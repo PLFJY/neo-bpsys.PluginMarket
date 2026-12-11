@@ -232,7 +232,7 @@ jobs:
       - name: Fail precheck job
         if: steps.run_precheck.outcome != 'success'
         run: |
-          echo "${{ steps.run_precheck.outputs.error_message }}"
+          echo "Manifest precheck failed; see the PR status comment."
           exit 1
 
   package_check:
@@ -265,9 +265,20 @@ jobs:
           git fetch --no-tags origin pull/${{ github.event.pull_request.number }}/head:refs/remotes/origin/pr/${{ github.event.pull_request.number }}
 
       - name: Materialize PR manifest
+        env:
+          MANIFEST_PATH: ${{ needs.precheck.outputs.manifest_path }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
-          mkdir -p "$(dirname "${{ needs.precheck.outputs.manifest_path }}")"
-          git show "refs/remotes/origin/pr/${{ github.event.pull_request.number }}:${{ needs.precheck.outputs.manifest_path }}" > "${{ needs.precheck.outputs.manifest_path }}"
+          if [[ ! "$MANIFEST_PATH" =~ ^PluginManifests/[A-Za-z0-9_][A-Za-z0-9_.-]*\.yml$ ]]; then
+            echo "Invalid plugin manifest path."
+            exit 1
+          fi
+          if [[ -L PluginManifests || -L "$MANIFEST_PATH" ]]; then
+            echo "Manifest path must not be a symlink."
+            exit 1
+          fi
+          mkdir -p PluginManifests
+          git show "refs/remotes/origin/pr/$PR_NUMBER:$MANIFEST_PATH" > "$MANIFEST_PATH"
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -281,9 +292,10 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           THREAT_BOOK_API_KEY: ${{ secrets.THREAT_BOOK_API_KEY }}
           MANUAL_REVIEW_APPROVED: ${{ contains(github.event.pull_request.labels.*.name, 'manual-review-approved') }}
+          MANIFEST_PATH: ${{ needs.precheck.outputs.manifest_path }}
         run: |
           ARGS=(
-            --manifest-path "${{ needs.precheck.outputs.manifest_path }}"
+            --manifest-path "$MANIFEST_PATH"
             --head-sha "${{ github.event.pull_request.head.sha }}"
             --repo "${{ github.repository }}"
             --token "${{ github.token }}"
@@ -430,15 +442,21 @@ jobs:
       - name: Comment when manual review is required
         if: always()
         uses: actions/github-script@v7
+        env:
+          PACKAGE_STATUS: ${{ steps.run_package.outputs.status }}
+          PACKAGE_SHA256: ${{ steps.run_package.outputs.sha256 }}
+          MANIFEST_PATH: ${{ needs.precheck.outputs.manifest_path }}
+          PLUGIN_ID: ${{ needs.precheck.outputs.plugin_id }}
+          PACKAGE_FILE_SIZE_MB: ${{ steps.run_package.outputs.file_size_mb }}
         with:
           script: |
             const marker = '<!-- plugin-market-manual-review -->';
             const issueNumber = context.payload.pull_request.number;
-            const status = `${{ steps.run_package.outputs.status }}`;
-            const sha256 = `${{ steps.run_package.outputs.sha256 }}`;
-            const manifestPath = `${{ needs.precheck.outputs.manifest_path }}`;
-            const pluginId = `${{ needs.precheck.outputs.plugin_id }}`;
-            const fileSizeMb = `${{ steps.run_package.outputs.file_size_mb }}`;
+            const status = process.env.PACKAGE_STATUS || '';
+            const sha256 = process.env.PACKAGE_SHA256 || '';
+            const manifestPath = process.env.MANIFEST_PATH || '';
+            const pluginId = process.env.PLUGIN_ID || '';
+            const fileSizeMb = process.env.PACKAGE_FILE_SIZE_MB || '';
 
             const comments = await github.paginate(github.rest.issues.listComments, {
               owner: context.repo.owner,
@@ -498,7 +516,7 @@ jobs:
       - name: Fail package job
         if: steps.run_package.outcome != 'success'
         run: |
-          echo "${{ steps.run_package.outputs.error_message }}"
+          echo "Package verification failed; see the PR status comment."
           exit 1
 
   plugin-pr-gate:

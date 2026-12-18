@@ -1,0 +1,116 @@
+name: Remove Plugin
+
+run-name: Remove plugin ${{ inputs.plugin_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      plugin_id:
+        description: "Exact plugin ID to remove (case-sensitive)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: read
+
+env:
+  PLUGIN_MARKET_STATE_RELEASE_TAG: market-state
+  PLUGIN_MARKET_STATE_ASSET_NAME: checksums.json
+
+jobs:
+  remove-plugin:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: plugin-market-state
+      cancel-in-progress: false
+
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      - name: Remove manifest and rebuild plugin index
+        env:
+          PLUGIN_ID: ${{ inputs.plugin_id }}
+          GITHUB_TOKEN: ${{ github.token }}
+          PYTHONPATH: scripts
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+
+          from plugin_market.checksum_store import GitHubReleaseChecksumStore
+          from plugin_market.common import MANIFEST_DIR, PLUGIN_INDEX_PATH, PluginMarketError, write_json_file
+          from plugin_market.index_builder import build_plugin_index
+          from plugin_market.manifest import parse_manifest_file
+          from plugin_market.pr_conflict_check import find_conflicting_pull_requests
+
+          plugin_id = os.environ["PLUGIN_ID"]
+          if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", plugin_id):
+              raise PluginMarketError("Invalid plugin ID.")
+
+          path = MANIFEST_DIR / f"{plugin_id}.yml"
+          if MANIFEST_DIR.is_symlink() or path.is_symlink() or not path.is_file():
+              raise PluginMarketError(f"Plugin manifest not found or not a regular file: {plugin_id}")
+          if parse_manifest_file(path).get("id") != plugin_id:
+              raise PluginMarketError("Manifest ID does not match the requested plugin ID.")
+
+          conflicts = find_conflicting_pull_requests(
+              repo=os.environ["GITHUB_REPOSITORY"],
+              token=os.environ["GITHUB_TOKEN"],
+              current_pr_number=0,
+              manifest_path=f"PluginManifests/{plugin_id}.yml",
+          )
+          if conflicts:
+              raise PluginMarketError(f"Resolve conflicting open PRs before removing the plugin: {conflicts}")
+
+          checksums = GitHubReleaseChecksumStore().load_checksums()
+          path.unlink()
+          index, _ = build_plugin_index(checksums=checksums, strict_checksums=True)
+          write_json_file(PLUGIN_INDEX_PATH, index)
+          print(f"Removed manifest and rebuilt index for {plugin_id}")
+          PY
+
+      - name: Commit and push removal
+        env:
+          PLUGIN_ID: ${{ inputs.plugin_id }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "135627876+github-actions[bot]@users.noreply.github.com"
+          git add -- "PluginManifests/$PLUGIN_ID.yml" PluginIndex.json
+          git commit -m "chore: remove plugin $PLUGIN_ID [skip plugin-index]"
+          git push origin HEAD:refs/heads/main
+
+      - name: Remove stored checksum
+        env:
+          PLUGIN_ID: ${{ inputs.plugin_id }}
+          GITHUB_TOKEN: ${{ github.token }}
+          PYTHONPATH: scripts
+        run: |
+          python3 - <<'PY'
+          import os
+
+          from plugin_market.checksum_store import GitHubReleaseChecksumStore
+          from plugin_market.common import append_step_summary
+
+          plugin_id = os.environ["PLUGIN_ID"]
+          store = GitHubReleaseChecksumStore()
+          try:
+              checksums = store.load_checksums()
+              if plugin_id in checksums:
+                  del checksums[plugin_id]
+                  store.save_checksums(checksums)
+          except Exception:
+              append_step_summary(f"Manifest and index removal for `{plugin_id}` were committed, but release checksum cleanup failed. Inspect the market-state release before further changes.")
+              raise
+          append_step_summary(f"Removed plugin `{plugin_id}` from the manifest directory, plugin index and checksum state.")
+          PY
